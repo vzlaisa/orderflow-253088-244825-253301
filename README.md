@@ -15,15 +15,18 @@ El proyecto cuenta con dos módulos independientes:
 | Módulo | Tecnología | Responsabilidad |
 |---|---|---|
 | `orders-api` | Spring Boot 3 (Java 21) | API REST para crear y consultar pedidos, con almacenamiento en memoria y health endpoint vía Actuator |
-| `notifications-lambda` | Java plano (sin framework aún) | Genera mensajes de confirmación de pedido; preparado para evolucionar a una función AWS Lambda |
+| `notifications-lambda` | Java plano (sin framework) | Genera mensajes de confirmación de pedido y se despliega como función AWS Lambda mediante `Handler` |
 
 ## Requisitos
 
 - Java 21
 - Maven 3.9+
 - Git
+- Terraform 1.11 o superior (para validar la infraestructura en local)
+- Docker (para construir la imagen de `orders-api`)
+- AWS CLI (para invocar la Lambda una vez desplegada)
 
-Más adelante: Docker, AWS CLI, Terraform, Minikube, kubectl y Kompose.
+Más adelante: Minikube, kubectl y Kompose.
 
 ## Bootstrap del repositorio del equipo
 
@@ -85,9 +88,24 @@ Reglas de validación al crear un pedido:
 Cada pedido creado recibe un `id` autoincremental (inicia en 1001) y un estado inicial `CREATED`. Los estados posibles son `CREATED`, `CONFIRMED` y `CANCELLED`. El almacenamiento es en memoria, por lo que los datos se pierden al reiniciar el servicio.
  
 ## Módulo `notifications-lambda`
- 
-Contiene la lógica de generación de mensajes de confirmación (`NotificationService`), aún sin integración con AWS. `NotificationMessage` es el registro con `orderId`, `customerId` y el texto del mensaje. Este módulo se preparará más adelante en el curso para ejecutarse como una función AWS Lambda.
- 
+
+Contiene la lógica de generación de mensajes de confirmación (`NotificationService`). `NotificationMessage` es el registro con `orderId`, `customerId` y el texto del mensaje.
+
+`Handler` es el punto de entrada de AWS Lambda: recibe el evento, llama a `NotificationService` y devuelve la confirmación como JSON. El evento puede llegar de forma directa (botón *Test* o `aws lambda invoke`) o dentro de `queryStringParameters` (Function URL).
+
+| Campo del evento | Obligatorio | Descripción |
+|---|---|---|
+| `orderId` | Sí | Identificador del pedido. Si falta o está en blanco, la invocación termina en error (`orderId required`) |
+| `customerId` | No | Identificador del cliente |
+
+Ejemplo de respuesta para `{"orderId":"1001","customerId":"c-1"}`:
+
+```json
+{"orderId":"1001","customerId":"c-1","message":"Order 1001 confirmed","version":"manual"}
+```
+
+El handler que se configura en Lambda es `mx.edu.orderflow.notifications.Handler::handleRequest`.
+
 ## Pruebas
  
 Cada módulo cuenta con pruebas unitarias con JUnit 5:
@@ -98,6 +116,81 @@ mvn clean test
  
 - `OrderServiceTest`: valida la creación correcta de pedidos y el rechazo de totales negativos.
 - `NotificationServiceTest`: valida la generación del mensaje de confirmación.
+- `HandlerTest`: valida la respuesta del handler con un evento directo y con `queryStringParameters`, y que falle cuando falta el `orderId` o está en blanco.
+
+## Infraestructura como código (Terraform)
+
+La carpeta `infra/` crea la función `notifications-lambda` en AWS con Terraform (versión 1.11 o superior).
+
+| Archivo | Contenido |
+|---|---|
+| `main.tf` | Backend S3, proveedor de AWS, rol de ejecución de la Lambda, política de logs y la función |
+| `variables.tf` | Variables `prefijo`, `jar`, `memoria` y `timeout` |
+| `outputs.tf` | Salidas `function_name`, `function_arn` y `cuenta` |
+
+**Estado remoto.** El estado de Terraform se guarda en un bucket de S3 con bloqueo nativo (`use_lockfile`), de modo que el equipo y el pipeline trabajan sobre el mismo estado. El bucket se creó a mano y no lo administra Terraform. El estado nunca se sube a Git.
+
+**Variables.**
+
+| Variable | Valor por defecto | Descripción |
+|---|---|---|
+| `prefijo` | `notifications` | Inicio del nombre de los recursos (la función queda como `notifications-lambda`) |
+| `jar` | `../notifications-lambda/target/notifications-lambda-0.1.0-SNAPSHOT.jar` | Ruta del `.jar` que genera `mvn package` |
+| `memoria` | `512` | Memoria de la función en MB (entre 128 y 1024) |
+| `timeout` | `10` | Segundos máximos por invocación |
+
+### Validar en local (sin credenciales de AWS)
+
+Desde la raíz del repositorio:
+
+```bash
+mvn -B package -pl notifications-lambda -am
+cd infra
+terraform fmt -check
+terraform init -backend=false
+terraform validate
+```
+
+No se ejecuta `terraform plan` ni `terraform apply` desde una laptop, de eso se encarga el pipeline.
+
+### Invocar la Lambda
+
+Después del despliegue:
+
+```bash
+aws lambda invoke --function-name notifications-lambda \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"orderId":"1001","customerId":"c-1"}' salida.json
+```
+
+Un evento sin `orderId` termina en error de la función, y es el caso que detecta la alarma.
+
+## Pipeline de infraestructura
+
+El workflow `.github/workflows/infra.yml` aplica el flujo **Pull Request → plan → revisión → merge → apply**:
+
+| Evento | Qué ocurre |
+|---|---|
+| Pull Request a `main` | Compila el `.jar` con pruebas, ejecuta `terraform fmt -check`, `init`, `validate` y `plan`. **No cambia nada en AWS** |
+| Push (merge) a `main` | Repite el flujo y ejecuta `terraform apply` con el plan revisado |
+
+Reglas del flujo:
+
+- Todo cambio de infraestructura entra por Pull Request aprobado por otro integrante. No hay push directo a `main` ni `apply` desde una laptop.
+- Solo corre si se cambia `infra/`, `notifications-lambda/`, el `pom.xml` o el propio workflow.
+- La autenticación con AWS usa **OIDC**, no hay claves de acceso guardadas en el repositorio.
+- Nunca corren dos ejecuciones de Terraform a la vez (`concurrency`).
+
+### Configuración requerida en GitHub
+
+En **Settings → Secrets and variables → Actions → Variables** (son datos de configuración, no secretos):
+
+| Variable | Para qué se usa |
+|---|---|
+| `AWS_TERRAFORM_ROLE_ARN` | ARN del rol de IAM `orderflow-terraform` que asume el pipeline por OIDC |
+| `AWS_REGION` | Región de AWS donde está el bucket del estado y se crea la función (`us-east-2`) |
+
+El rol de IAM debe tener una *trust policy* que acepte los eventos `ref:refs/heads/main` y `pull_request` de este repositorio, y permisos sobre el bucket del estado, IAM y Lambda.
 
 ## Análisis de calidad (SonarCloud)
  
