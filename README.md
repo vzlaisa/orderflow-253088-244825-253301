@@ -128,7 +128,7 @@ La carpeta `infra/` crea la función `notifications-lambda` en AWS con Terraform
 | `variables.tf` | Variables `prefijo`, `jar`, `memoria` y `timeout` |
 | `outputs.tf` | Salidas `function_name`, `function_arn` y `cuenta` |
 
-**Estado remoto.** El estado de Terraform se guarda en un bucket de S3 con bloqueo nativo (`use_lockfile`), de modo que el equipo y el pipeline trabajan sobre el mismo estado. El bucket se creó a mano y no lo administra Terraform. El estado nunca se sube a Git.
+**Estado remoto.** El estado de Terraform se guarda en el bucket `orderflow-terraform-state-zubia-2026` en `us-east-2`, con bloqueo nativo (`use_lockfile`), de modo que el equipo y el pipeline trabajan sobre el mismo estado. El bucket se creó a mano y no lo administra Terraform. El estado nunca se sube a Git. Si el nombre o región reales del bucket difieren, actualiza el bloque `backend "s3"` en `infra/main.tf` antes de abrir el PR.
 
 **Variables.**
 
@@ -190,7 +190,25 @@ En **Settings → Secrets and variables → Actions → Variables** (son datos d
 | `AWS_TERRAFORM_ROLE_ARN` | ARN del rol de IAM `orderflow-terraform` que asume el pipeline por OIDC |
 | `AWS_REGION` | Región de AWS donde está el bucket del estado y se crea la función (`us-east-2`) |
 
-El rol de IAM debe tener una *trust policy* que acepte los eventos `ref:refs/heads/main` y `pull_request` de este repositorio, y permisos sobre el bucket del estado, IAM y Lambda.
+El rol de IAM debe tener una *trust policy* para el proveedor OIDC `token.actions.githubusercontent.com`, con audiencia `sts.amazonaws.com` y estos dos `sub` exactos (sustituye `OWNER/REPO` por la ruta de este repositorio):
+
+```text
+repo:OWNER/REPO:pull_request
+repo:OWNER/REPO:ref:refs/heads/main
+```
+
+El rol necesita permisos para leer/escribir el objeto de estado y su archivo de bloqueo en el bucket, y para administrar los recursos declarados en `infra/` (rol de ejecución y adjunto de política IAM, y función Lambda). El rol de ejecución `notifications-lambda-role` es distinto del rol OIDC `orderflow-terraform`. No guardes llaves de AWS en GitHub. La variable `AWS_TERRAFORM_ROLE_ARN` debe ser el ARN del rol OIDC, no el rol de ejecución de Lambda.
+
+### Verificación de AWS por Integrante A
+
+Antes de ejecutar el workflow, confirma en la consola de AWS:
+
+1. En **S3 → Buckets**, existe `orderflow-terraform-state-zubia-2026` y su región es `US East (Ohio) us-east-2`.
+2. En **IAM → Identity providers**, existe `token.actions.githubusercontent.com`; su audiencia incluye `sts.amazonaws.com`.
+3. En **IAM → Roles → orderflow-terraform → Trust relationships**, la política incluye los dos `sub` anteriores y el `aud` `sts.amazonaws.com`.
+4. En **IAM → Roles → orderflow-terraform → Permissions**, están los permisos de backend S3 y de los recursos declarados por Terraform. Evita adjuntar permisos administrativos amplios si pueden limitarse a los recursos del proyecto.
+5. En GitHub → **Settings → Secrets and variables → Actions → Variables**, `AWS_TERRAFORM_ROLE_ARN` contiene el ARN de `orderflow-terraform` y `AWS_REGION` vale `us-east-2`.
+6. Abre un PR a `main`: el job debe autenticarse por OIDC y llegar a `Plan`. Tras revisar y fusionar el PR, el job de `main` debe terminar `Apply`; entonces confirma en **Lambda → Functions** que aparece `notifications-lambda` en `us-east-2`.
 
 ## Análisis de calidad (SonarCloud)
  

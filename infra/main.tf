@@ -3,7 +3,7 @@ terraform {
 
   # Estado remoto compartido, con bloqueo nativo de S3.
   backend "s3" {
-    bucket       = "order-terraform-state-zubia-2026"
+    bucket       = "orderflow-terraform-state-zubia-2026"
     key          = "orderflow/terraform.tfstate"
     region       = "us-east-2"
     use_lockfile = true
