@@ -220,7 +220,7 @@ Antes de ejecutar el workflow, confirma en la consola de AWS:
 | `.dockerignore` | Excluye `.git`, `.idea`, `target`, `k8s`, `docs` e `infra` del contexto de build |
 | `k8s/orders-api-deployment.yaml` | Deployment con 2 réplicas, `readinessProbe` en `/actuator/health`, `imagePullPolicy: IfNotPresent` y `resources` |
 | `k8s/orders-api-service.yaml` | Service `NodePort` en el puerto 8080 |
-| `k8s/CORRECCIONES.md` | Tabla de lo que generó Kompose, el problema y la corrección |
+| `k8s/correcciones.md` | Lo que generó Kompose, el problema y la corrección |
 
 ### Qué se corrigió de lo que generó Kompose
 
