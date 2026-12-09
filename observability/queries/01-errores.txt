@@ -1,0 +1,4 @@
+fields @timestamp, @requestId, @message
+| filter @message like /ERROR|Exception/
+| sort @timestamp desc
+| limit 20

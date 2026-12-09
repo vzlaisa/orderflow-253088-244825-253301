@@ -1,0 +1,2 @@
+filter @type = "REPORT"
+| stats count(*) as invocaciones, avg(@duration) as promedio_ms, pct(@duration, 95) as p95_ms, max(@duration) as maximo_ms by bin(5m)

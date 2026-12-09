@@ -1,0 +1,2 @@
+filter @type = "REPORT" and ispresent(@initDuration)
+| stats count(*) as cold_starts, avg(@initDuration) as init_promedio_ms, max(@initDuration) as init_maximo_ms by bin(1h)
