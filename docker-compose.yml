@@ -1,0 +1,10 @@
+services:
+  orders-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: orders-api:1.0.0
+    ports:
+      - "8080:8080"
+    labels:
+      kompose.service.type: nodeport

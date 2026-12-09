@@ -26,7 +26,7 @@ El proyecto cuenta con dos módulos independientes:
 - Docker (para construir la imagen de `orders-api`)
 - AWS CLI (para invocar la Lambda una vez desplegada)
 
-Más adelante: Minikube, kubectl y Kompose.
+Para Kubernetes: Minikube, kubectl y Kompose (ver [Despliegue de orders-api en Kubernetes](#despliegue-de-orders-api-en-kubernetes-minikube)).
 
 ## Bootstrap del repositorio del equipo
 
@@ -209,6 +209,80 @@ Antes de ejecutar el workflow, confirma en la consola de AWS:
 4. En **IAM → Roles → orderflow-terraform → Permissions**, están los permisos de backend S3 y de los recursos declarados por Terraform. Evita adjuntar permisos administrativos amplios si pueden limitarse a los recursos del proyecto.
 5. En GitHub → **Settings → Secrets and variables → Actions → Variables**, `AWS_TERRAFORM_ROLE_ARN` contiene el ARN de `orderflow-terraform` y `AWS_REGION` vale `us-east-2`.
 6. Abre un PR a `main`: el job debe autenticarse por OIDC y llegar a `Plan`. Tras revisar y fusionar el PR, el job de `main` debe terminar `Apply`; entonces confirma en **Lambda → Functions** que aparece `notifications-lambda` en `us-east-2`.
+
+## Despliegue de orders-api en Kubernetes (Minikube)
+
+`orders-api` corre en Minikube con dos réplicas. El `docker-compose.yml` describe el servicio, Kompose genera los manifiestos y luego se corrigen a mano.
+
+| Archivo | Contenido |
+|---|---|
+| `docker-compose.yml` | Servicio `orders-api`: build desde la raíz con el `Dockerfile`, imagen `orders-api:1.0.0`, puerto 8080 y Service tipo `nodeport` |
+| `.dockerignore` | Excluye `.git`, `.idea`, `target`, `k8s`, `docs` e `infra` del contexto de build |
+| `k8s/orders-api-deployment.yaml` | Deployment con 2 réplicas, `readinessProbe` en `/actuator/health`, `imagePullPolicy: IfNotPresent` y `resources` |
+| `k8s/orders-api-service.yaml` | Service `NodePort` en el puerto 8080 |
+| `k8s/correcciones.md` | Lo que generó Kompose, el problema y la corrección |
+
+### Qué se corrigió de lo que generó Kompose
+
+| Qué generó Kompose | Corrección |
+|---|---|
+| `replicas: 1` | `replicas: 2` |
+| Sin `readinessProbe` | `httpGet` a `/actuator/health`, puerto 8080 |
+| Sin `imagePullPolicy` | `IfNotPresent`, porque la imagen solo existe local en Minikube |
+| Sin `resources` | `requests` y `limits` de CPU y memoria |
+| Anotaciones con rutas locales (`C:\Users\...`) | Se eliminaron |
+| Puerto con `name: "8080"` | `name: http` |
+
+El detalle está en [`k8s/correcciones.md`](k8s/correcciones.md). La salida original de Kompose y las correcciones están en commits separados (`10b8ec0` y `c86a20d`), para ver el diff:
+
+```bash
+git diff 10b8ec0 c86a20d -- k8s/
+```
+
+### Desplegar en Minikube
+
+Con Docker Desktop abierto, desde la raíz del repositorio:
+
+```bash
+docker compose build
+minikube start --driver=docker
+minikube image load orders-api:1.0.0
+kubectl apply -f k8s/
+kubectl get pods
+```
+
+Deben aparecer dos pods `orders-api-*` en `1/1 Running`. Mientras la aplicación arranca se ven en `0/1`, porque Kubernetes espera a que `/actuator/health` responda antes de enviarles tráfico.
+
+### Probar la API
+
+En una segunda terminal, déjala abierta (con el driver de Docker el túnel termina si se cierra):
+
+```bash
+minikube service orders-api --url
+```
+
+Con la URL que muestre:
+
+```bash
+curl http://127.0.0.1:<puerto>/actuator/health
+curl http://127.0.0.1:<puerto>/api/orders
+```
+
+`/actuator/health` debe responder `UP` y `/api/orders` una lista vacía. En PowerShell usa `curl.exe` o `Invoke-RestMethod`, porque `curl` es un alias de `Invoke-WebRequest`.
+
+Para comprobar réplicas y readiness:
+
+```bash
+kubectl describe deploy orders-api | grep -E "Replicas|Readiness|Image"
+```
+
+En PowerShell: `kubectl describe deploy orders-api | Select-String "Replicas|Readiness|Image"`.
+
+### Advertencias
+
+* **No vuelvas a ejecutar `kompose convert -o k8s/`**: sobrescribe las correcciones. Si hay que cambiar algo, edita los YAML directamente.
+* `OrderService` guarda los pedidos en memoria, así que con 2 réplicas cada pod tiene su propio estado: un `POST` y el `GET` siguiente pueden caer en pods distintos. Resolverlo requiere una base de datos compartida.
+* La imagen se carga con `minikube image load` y no desde un registro. Si reconstruyes la imagen, cárgala de nuevo y reinicia con `kubectl rollout restart deploy orders-api`.
 
 ## Análisis de calidad (SonarCloud)
  
