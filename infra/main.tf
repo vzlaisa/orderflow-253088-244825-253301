@@ -63,5 +63,12 @@ resource "aws_lambda_function" "notifications" {
   memory_size      = var.memoria
   timeout          = var.timeout
 
-  depends_on = [aws_iam_role_policy_attachment.logs]
+  tracing_config {
+    mode = "Active"
+  }
+
+  depends_on = [
+    aws_iam_role_policy_attachment.logs,
+    aws_iam_role_policy_attachment.xray,
+  ]
 }
