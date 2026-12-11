@@ -124,9 +124,10 @@ La carpeta `infra/` crea la función `notifications-lambda` en AWS con Terraform
 
 | Archivo | Contenido |
 |---|---|
-| `main.tf` | Backend S3, proveedor de AWS, rol de ejecución de la Lambda, política de logs y la función |
+| `main.tf` | Backend S3, proveedor de AWS, rol de ejecución de la Lambda, política de logs y la función (con rastreo X-Ray activo) |
 | `variables.tf` | Variables `prefijo`, `jar`, `memoria` y `timeout` |
 | `outputs.tf` | Salidas `function_name`, `function_arn` y `cuenta` |
+| `observability.tf` | Variable `alert_email`, tema SNS, suscripción por correo, alarma de errores y permiso de X-Ray |
 
 **Estado remoto.** El estado de Terraform se guarda en el bucket `orderflow-terraform-state-zubia-2026` en `us-east-2`, con bloqueo nativo (`use_lockfile`), de modo que el equipo y el pipeline trabajan sobre el mismo estado. El bucket se creó a mano y no lo administra Terraform. El estado nunca se sube a Git. Si el nombre o región reales del bucket difieren, actualiza el bloque `backend "s3"` en `infra/main.tf` antes de abrir el PR.
 
@@ -138,6 +139,7 @@ La carpeta `infra/` crea la función `notifications-lambda` en AWS con Terraform
 | `jar` | `../notifications-lambda/target/notifications-lambda-0.1.0-SNAPSHOT.jar` | Ruta del `.jar` que genera `mvn package` |
 | `memoria` | `512` | Memoria de la función en MB (entre 128 y 1024) |
 | `timeout` | `10` | Segundos máximos por invocación |
+| `alert_email` | *(sin valor)* | Correo que recibe los avisos de la alarma. Está en `observability.tf` y el pipeline la toma de la variable `ALERT_EMAIL` del repositorio |
 
 ### Validar en local (sin credenciales de AWS)
 
@@ -163,7 +165,7 @@ aws lambda invoke --function-name notifications-lambda \
   --payload '{"orderId":"1001","customerId":"c-1"}' salida.json
 ```
 
-Un evento sin `orderId` termina en error de la función, y es el caso que detecta la alarma.
+Un evento sin `orderId` termina en error de la función, y es el caso que detecta la alarma (ver [Observabilidad](#observabilidad-alarma-logs-insights-y-x-ray)).
 
 ## Pipeline de infraestructura
 
@@ -189,6 +191,7 @@ En **Settings → Secrets and variables → Actions → Variables** (son datos d
 |---|---|
 | `AWS_TERRAFORM_ROLE_ARN` | ARN del rol de IAM `orderflow-terraform` que asume el pipeline por OIDC |
 | `AWS_REGION` | Región de AWS donde está el bucket del estado y se crea la función (`us-east-2`) |
+| `ALERT_EMAIL` | Correo que se suscribe al tema SNS de la alarma. Se pasa a Terraform como `TF_VAR_alert_email`. Sin ella el `plan` falla |
 
 El rol de IAM debe tener una *trust policy* para el proveedor OIDC `token.actions.githubusercontent.com`, con audiencia `sts.amazonaws.com`. Este repositorio usa el formato inmutable de GitHub para `sub`, que incorpora los IDs del owner y del repositorio. Los sujetos de este repositorio son:
 
@@ -197,7 +200,7 @@ repo:vzlaisa@147114185/orderflow-253088-244825-253301@1345523407:pull_request
 repo:vzlaisa@147114185/orderflow-253088-244825-253301@1345523407:ref:refs/heads/main
 ```
 
-El rol necesita permisos para leer/escribir el objeto de estado y su archivo de bloqueo en el bucket, y para administrar los recursos declarados en `infra/` (rol de ejecución y adjunto de política IAM, y función Lambda). El rol de ejecución `notifications-lambda-role` es distinto del rol OIDC `orderflow-terraform`. No guardes llaves de AWS en GitHub. La variable `AWS_TERRAFORM_ROLE_ARN` debe ser el ARN del rol OIDC, no el rol de ejecución de Lambda.
+El rol necesita permisos para leer/escribir el objeto de estado y su archivo de bloqueo en el bucket, y para administrar los recursos declarados en `infra/`: rol de ejecución y adjuntos de política IAM (incluido `AWSXRayDaemonWriteAccess`), función Lambda, tema y suscripción de SNS y alarmas de CloudWatch.
 
 ### Verificación de AWS por Integrante A
 
@@ -209,6 +212,55 @@ Antes de ejecutar el workflow, confirma en la consola de AWS:
 4. En **IAM → Roles → orderflow-terraform → Permissions**, están los permisos de backend S3 y de los recursos declarados por Terraform. Evita adjuntar permisos administrativos amplios si pueden limitarse a los recursos del proyecto.
 5. En GitHub → **Settings → Secrets and variables → Actions → Variables**, `AWS_TERRAFORM_ROLE_ARN` contiene el ARN de `orderflow-terraform` y `AWS_REGION` vale `us-east-2`.
 6. Abre un PR a `main`: el job debe autenticarse por OIDC y llegar a `Plan`. Tras revisar y fusionar el PR, el job de `main` debe terminar `Apply`; entonces confirma en **Lambda → Functions** que aparece `notifications-lambda` en `us-east-2`.
+
+## Observabilidad (alarma, Logs Insights y X-Ray)
+
+La observabilidad de `notifications-lambda` también es código: se crea con el mismo pipeline que la función.
+
+| Recurso | Qué hace |
+|---|---|
+| Tema SNS `orderflow-alertas` | Canal por el que salen los avisos |
+| Suscripción por correo | Envía los avisos al correo de `ALERT_EMAIL` |
+| Alarma `notifications-lambda-errores` | Vigila la métrica `Errors` de la Lambda (suma cada 60 s, umbral mayor a 0). Avisa al pasar a `ALARM` y al volver a `OK` |
+| Rastreo activo (X-Ray) | `tracing_config` en modo `Active` en la función y permiso `AWSXRayDaemonWriteAccess` en su rol |
+
+### Confirmar la suscripción
+
+Tras el primer `apply`, SNS envía un correo de confirmación. Hay que abrirlo y hacer clic en *Confirm subscription*. Hasta entonces la suscripción queda pendiente y no llegan los avisos de la alarma. En SNS → Subscriptions debe aparecer como `Confirmed`.
+
+### Provocar el error y ver la alarma
+
+Con la función ya desplegada, invoca la Lambda con un evento sin `orderId`:
+
+```bash
+aws lambda invoke --region us-east-2 --function-name notifications-lambda \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"customerId":"c-1"}' salida.json
+```
+
+La respuesta trae `"FunctionError": "Unhandled"`. En CloudWatch → Alarmas, `notifications-lambda-errores` pasa a `ALARM` en uno a tres minutos y llega un correo. Para volver a `OK`, invoca la función con un `orderId` válido y espera unos minutos sin errores. Las transiciones se ven en la pestaña *Historial* de la alarma, en UTC.
+
+No se cambia la alarma ni ningún recurso desde la consola ni desde CloudShell. Cualquier ajuste entra por PR.
+
+### Consultas de Logs Insights
+
+Están en `observability/queries/` y se ejecutan sobre el grupo `/aws/lambda/notifications-lambda`:
+
+| Archivo | Qué responde |
+|---|---|
+| `01-errores.txt` | Qué errores hubo y cuándo |
+| `02-duracion.txt` | Invocaciones y duración (promedio, p95 y máximo) cada 5 minutos |
+| `03-cold-starts.txt` | Cuántos arranques en frío hubo y cuánto tardaron |
+
+Copia el contenido del archivo en CloudWatch → Logs Insights y ejecútalo. Si añades `sort` o `limit` después de un `stats`, no hace falta: la consola los agrega por defecto, pero el archivo del repositorio es la versión de referencia.
+
+### Rastreo con X-Ray
+
+Con el rastreo activo, cada invocación genera una traza. Se ve en CloudWatch → X-Ray traces, y la función muestra *Active tracing: Enabled* en Configuration → Monitoring and operations tools.
+
+### Métricas DORA
+
+El cálculo de las cinco métricas con los runs de `infra.yml`, la fuente de cada número y la mejora propuesta están en [`observability/dora.md`](observability/dora.md).
 
 ## Despliegue de orders-api en Kubernetes (Minikube)
 
